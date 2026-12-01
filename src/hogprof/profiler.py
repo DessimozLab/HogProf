@@ -8,10 +8,11 @@ from pathlib import Path
 import numpy as np
 
 from hogprof import artifacts, hashstore
-from hogprof.background import Calibration
+from hogprof.background import Calibration, fdr_bh
 from hogprof.hashstore import HashStore
 from hogprof.manifest import IndexManifest
 from hogprof.metadata import HogEntry, HogEntryIndex, HogQueryHit, HogQueryResult
+from hogprof.presets import CORRECTIONS
 from hogprof.utils import hashutils
 
 np.random.seed(0)
@@ -193,25 +194,45 @@ class Profiler:
                               hog_name: str,
                               level : str | None = None,
                               alpha: float = 0.05,
-                              max_candidates: int = 100) -> HogQueryResult:
+                              max_candidates: int = 100,
+                              correction: str = "none") -> HogQueryResult:
         """
         Find HOGs similar to the one with (`hog_name`, `level`) at
-        the significance threshold `alpha`.
+        the significance threshold `alpha`. With `correction="fdr_bh"`,
+        `alpha` is the false discovery rate over all HOGs of the level.
         """
         if not self.slice_subhogs:
             raise ValueError("Significance search is only supported with --slice-subhogs")
+        if correction not in CORRECTIONS:
+            raise ValueError(f"Unknown correction {correction!r}, expected one of {CORRECTIONS}")
+        corrected = correction != "none"
 
         hog = self._resolve_hog(hog_name, level)
 
+        # Corrected significance implies uncorrected: the threshold is a prefilter
         threshold = self.calibration.threshold(hog.level, alpha)
         if threshold is None:
             logger.warning("No hit can be significant at alpha=%s at level %s "
                            "(see `hogprof calibrate` warnings)", alpha, hog.level)
-            return HogQueryResult.from_hits([], with_p_values=True)
+            return HogQueryResult.from_hits([], with_p_values=True, with_q_values=corrected)
 
-        hit_keys, jaccards = self._exact_level_search(hog, threshold, max_candidates)
-        hits = [self.hog_index.get_hog_by_key(int(hit_key)) for hit_key in hit_keys]
+        # q-values depend on all candidates passing the threshold, so
+        # max_candidates can only be applied after the correction
+        hit_keys, jaccards = self._exact_level_search(hog, threshold,
+                                                      None if corrected else max_candidates)
         p_values = self.calibration.p_values(hog.level, np.array([j for j in jaccards]))
+        q_values = [None] * len(p_values)
+
+        if correction == "fdr_bh":
+            num_tests = len(self.hog_index.keys_at_level(hog.level)) - 1
+            q_values = fdr_bh(p_values, num_tests)
+
+            # hits are sorted by Jaccard, so q-values are non-decreasing
+            keep = np.flatnonzero(q_values <= alpha)[:max_candidates]
+            hit_keys, jaccards = hit_keys[keep], jaccards[keep]
+            p_values, q_values = p_values[keep], q_values[keep]
+
+        hits = [self.hog_index.get_hog_by_key(int(hit_key)) for hit_key in hit_keys]
 
         rows = [
             HogQueryHit(
@@ -220,16 +241,17 @@ class Profiler:
                 hit_level=hit.level,
                 jaccard=j,
                 p_value=float(p),
+                q_value=None if q is None else float(q),
             )
-            for hit, j, p in zip(hits, jaccards, p_values)
+            for hit, j, p, q in zip(hits, jaccards, p_values, q_values)
         ]
-        return HogQueryResult.from_hits(rows, with_p_values=True)
+        return HogQueryResult.from_hits(rows, with_p_values=True, with_q_values=corrected)
 
 
     def _exact_level_search(self,
                             query: HogEntry,
                             min_jaccard: float,
-                            max_candidates: int) -> tuple[np.ndarray, np.ndarray]:
+                            max_candidates: int | None) -> tuple[np.ndarray, np.ndarray]:
         """
         For `hog` defined at a certain level, returns the HOGs within radius=`min_jaccard`
         at the same level. Brute forces through the index/MAPPING file (not the forest),
@@ -255,10 +277,12 @@ def run_search(index_dir: Path,
                level: str = None,
                k: int = 10,
                threshold: float | None = None,
+               correction: str = "none",
                ):
     with Profiler.from_index_dir(index_dir) as p:
         if threshold:
-            result = p.query_hog_significant(hog_id, level=level, alpha=threshold)
+            result = p.query_hog_significant(hog_id, level=level, alpha=threshold,
+                                             correction=correction)
         else:
             result = p.query_hog(hog_id, level=level, k=k)
 

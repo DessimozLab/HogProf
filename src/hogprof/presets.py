@@ -21,3 +21,6 @@ DB_PRESETS = {
 }
 
 DEFAULT_ALPHAS = [0.1, 0.05, 0.01]
+
+# Multiple testing corrections of `search --threshold`, named as in statsmodels
+CORRECTIONS = ["none", "fdr_bh"]

@@ -141,6 +141,25 @@ def empirical_p_values(null_counts: np.ndarray, jaccards: np.ndarray,
     return (survival[bins] + 1) / (survival[0] + 1)
 
 
+def fdr_bh(p_values: np.ndarray, num_tests: int) -> np.ndarray:
+    """
+    Benjamini-Hochberg adjusted p-values (q-values) of `p_values` out of
+    `num_tests` tests. Tests not passed in are assumed to have p-values
+    above alpha: then q <= alpha is decided exactly for the passed ones
+    """
+    p = np.asarray(p_values, dtype=np.float64)
+    if len(p) > num_tests:
+        raise ValueError(f"{len(p)} p-values for {num_tests} tests")
+
+    order = np.argsort(p)
+    ranks = np.arange(1, len(p) + 1)
+    # q_(i) = min over j >= i of p_(j) * m / j
+    q_sorted = np.minimum.accumulate((p[order] * num_tests / ranks)[::-1])[::-1]
+    q = np.empty_like(p)
+    q[order] = np.minimum(q_sorted, 1.0)
+    return q
+
+
 def _thresholds(null_counts: np.ndarray,
                 alphas: Iterable[float],
                 num_permutations: int) -> dict[str, float | None]:

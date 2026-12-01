@@ -532,6 +532,8 @@ class SearchParserBuilder(ParserBuilder):
         self._add_args()
 
     def _add_args(self):
+        from hogprof.presets import CORRECTIONS
+
         parser = self.parser
         parser.add_argument("hog_id",
                             help="HOG ID for similarity search",
@@ -551,10 +553,17 @@ class SearchParserBuilder(ParserBuilder):
                            help="Minimal significance level",
                            type=float,
                            default=None)
+        parser.add_argument("--correction",
+                            help="Multiple testing correction of --threshold over all HOGs "
+                                 "of the level: none, or fdr_bh for Benjamini-Hochberg "
+                                 "false discovery rate (default:none)",
+                            choices=CORRECTIONS, default="none")
         parser.set_defaults(func=run_search)
 
     def validate(self):
-        pass
+        parsed_args = self.parsed_args
+        if parsed_args.correction != "none" and parsed_args.threshold is None:
+            self.parser.error("--correction requires --threshold")
 
 
 class CalibrateParserBuilder(ParserBuilder):

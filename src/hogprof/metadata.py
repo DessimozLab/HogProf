@@ -18,6 +18,10 @@ class HogQueryHit:
     # used for significance search only
     p_value: float | None = None
 
+    # `p_value` adjusted for testing all HOGs of the level;
+    # used for significance search with a correction only
+    q_value: float | None = None
+
 
 @dataclass(frozen=True, slots=True)
 class HogQueryResult:
@@ -26,7 +30,10 @@ class HogQueryResult:
     hits: pl.DataFrame
 
     @classmethod
-    def from_hits(cls, hits: list[HogQueryHit], with_p_values: bool = False) -> "HogQueryResult":
+    def from_hits(cls,
+                  hits: list[HogQueryHit],
+                  with_p_values: bool = False,
+                  with_q_values: bool = False) -> "HogQueryResult":
         df = pl.DataFrame(
             [asdict(hit) for hit in hits],
             schema={
@@ -35,10 +42,13 @@ class HogQueryResult:
                 "hit_level": pl.String,
                 "jaccard": pl.Float64,
                 "p_value": pl.Float64,
+                "q_value": pl.Float64,
             },
         )
         if not with_p_values:
             df = df.drop("p_value")
+        if not with_q_values:
+            df = df.drop("q_value")
         return cls(df.sort("jaccard", descending=True))
 
     def __len__(self) -> int:
