@@ -195,11 +195,12 @@ class Profiler:
                               level : str | None = None,
                               alpha: float = 0.05,
                               max_candidates: int = 100,
-                              correction: str = "none") -> HogQueryResult:
+                              correction: str = "fdr_bh") -> HogQueryResult:
         """
         Find HOGs similar to the one with (`hog_name`, `level`) at
-        the significance threshold `alpha`. With `correction="fdr_bh"`,
-        `alpha` is the false discovery rate over all HOGs of the level.
+        the significance threshold `alpha`. With `correction="fdr_bh"` (default),
+        `alpha` is the false discovery rate over all HOGs of the level and
+        hits have both their p-value and q-value; "none" tests each HOG at `alpha`.
         """
         if not self.slice_subhogs:
             raise ValueError("Significance search is only supported with --slice-subhogs")
@@ -277,7 +278,7 @@ def run_search(index_dir: Path,
                level: str = None,
                k: int = 10,
                threshold: float | None = None,
-               correction: str = "none",
+               correction: str = "fdr_bh",
                ):
     with Profiler.from_index_dir(index_dir) as p:
         if threshold:

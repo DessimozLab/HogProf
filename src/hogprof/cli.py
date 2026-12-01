@@ -555,15 +555,18 @@ class SearchParserBuilder(ParserBuilder):
                            default=None)
         parser.add_argument("--correction",
                             help="Multiple testing correction of --threshold over all HOGs "
-                                 "of the level: none, or fdr_bh for Benjamini-Hochberg "
-                                 "false discovery rate (default:none)",
-                            choices=CORRECTIONS, default="none")
+                                 "of the level: fdr_bh for Benjamini-Hochberg false discovery "
+                                 "rate, reported as q_value next to p_value; none for "
+                                 "per-HOG p-values only (default:fdr_bh)",
+                            choices=CORRECTIONS, default=None)
         parser.set_defaults(func=run_search)
 
     def validate(self):
         parsed_args = self.parsed_args
-        if parsed_args.correction != "none" and parsed_args.threshold is None:
+        if parsed_args.correction is not None and parsed_args.threshold is None:
             self.parser.error("--correction requires --threshold")
+        if parsed_args.correction is None:
+            parsed_args.correction = "fdr_bh"
 
 
 class CalibrateParserBuilder(ParserBuilder):

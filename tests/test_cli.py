@@ -108,6 +108,24 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(2, error.exception.code)
                 self.assertIn('unrecognized arguments', stderr.getvalue())
 
+    def test_search_correction(self):
+        search = self.enterContext(patch('hogprof.profiler.run_search'))
+        self.enterContext(patch.object(cli, 'print_search_result'))
+        base = ['search', 'HOG:1', '--index-dir', str(self.work)]
+        cases = (
+            (['-t', '0.05'], 'fdr_bh'),  # the default with --threshold
+            (['-t', '0.05', '--correction', 'none'], 'none'),
+            ([], 'fdr_bh'),  # unused without --threshold
+        )
+        for option, correction in cases:
+            with self.subTest(option=option):
+                search.reset_mock()
+                self.assertEqual(0, cli.main(base + option))
+                self.assertEqual(correction, search.call_args.kwargs['correction'])
+
+        self.assert_cli_error(base + ['--correction', 'none'], '--correction requires --threshold')
+        self.assert_cli_error(base + ['-t', '0.05', '--correction', 'bonferroni'], 'invalid choice')
+
     def test_process_arguments_are_used(self):
         with patch.object(sys, 'argv', ['hogprof'] + self.arguments()):
             self.assertEqual(0, cli.main())

@@ -1,20 +1,24 @@
-"""Multiple testing correction of the significance search."""
+"""Per-level calibration and the multiple testing correction of the significance search."""
 
 import unittest
-from types import SimpleNamespace
-from unittest.mock import Mock
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import h5py
 import numpy as np
+import polars as pl
+from datasketch import WeightedMinHashGenerator
 
-from hogprof.background import Calibration, LevelBackground, _thresholds, fdr_bh
-from hogprof.profiler import Profiler
+from hogprof.artifacts import CALIBRATION, HASHSTORE, MAPPING
+from hogprof.background import Calibration, calibrate, fdr_bh
+from hogprof.manifest import IndexManifest
+from hogprof.metadata import HogEntryIndex
+from hogprof.profiler import Profiler, run_search
 
-NPERM = 10
+NPERM = 64
+DATASET = "NoFilterNoMask"
+NCOLS = 60
 ALPHA = 0.05
-
-# 1000 null pairs: p is 0.001 at J=1.0, 0.016 at J=0.5,
-# 0.031 at J=0.3 and 0.051 at J=0.2, the threshold of ALPHA is J=0.3
-NULL_COUNTS = [900, 50, 20, 10, 5, 5, 4, 3, 2, 1, 0]
 
 
 def bh_reference(p, num_tests):
@@ -57,66 +61,120 @@ class FdrBhTest(unittest.TestCase):
 
 
 class SignificantSearchTest(unittest.TestCase):
-    def profiler(self, jaccards):
-        """Profiler at one level "L": the query is key 0, candidates have `jaccards`"""
-        level_keys = np.arange(len(jaccards) + 1)
-        all_jaccards = np.concatenate([[1.0], jaccards])
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
 
-        profiler = Profiler.__new__(Profiler)
-        profiler.slice_subhogs = True
-        profiler.calibration = Calibration(
-            num_permutations=NPERM, sample_size=100, seed=0, alphas=[ALPHA],
-            levels={"L": LevelBackground(num_hogs=len(level_keys), num_sampled=46,
-                                         null_counts=NULL_COUNTS,
-                                         thresholds=_thresholds(np.array(NULL_COUNTS), [ALPHA], NPERM))},
-        )
-        profiler._resolve_hog = Mock(return_value=SimpleNamespace(hog_key=0, level="L"))
-        profiler.hog_index = Mock()
-        profiler.hog_index.keys_at_level.return_value = level_keys
-        profiler.hog_index.get_hog_by_key.side_effect = lambda key: SimpleNamespace(
-            hog_id=f"HOG:{key}", level="L")
-        profiler.hashes = Mock()
-        profiler.hashes.batch_jaccard.side_effect = lambda query, keys: all_jaccards[keys]
-        return profiler
+        # Two levels of binary profiles over NCOLS columns, each with its own
+        # background density, so their null distributions differ. At each
+        # level, the query has 3 identical copies (strong hits), 8 noisy
+        # copies (weak hits) and unrelated random profiles; every HOG is
+        # its own family
+        rng = np.random.default_rng(3)
+        profiles, rows = [], []
+        for level, density, num_random in (("Aves", 0.5, 200), ("Passeriformes", 0.3, 120)):
+            query = rng.random(NCOLS) < density
+            level_profiles = (
+                [("query", query)]
+                + [(f"copy{i}", query.copy()) for i in range(3)]
+                + [(f"noisy{i}", query ^ (rng.random(NCOLS) < f))
+                   for i, f in enumerate(np.linspace(0.05, 0.4, 8))]
+                + [(f"random{i}", rng.random(NCOLS) < density) for i in range(num_random)]
+            )
+            for name, profile in level_profiles:
+                hog_id = f"HOG:{level}_{name}"
+                rows.append({"hog_key": len(rows), "fam_id": hog_id, "hog_id": hog_id,
+                             "level": level, "source": "test"})
+                profiles.append(np.where(profile.any(), profile, query))
 
-    def test_uncorrected_search_is_unchanged(self):
-        jaccards = np.array([1.0, 1.0, 0.9, 0.5, 0.5, 0.5, 0.3, 0.3, 0.3, 0.3] + [0.0] * 40)
-        hits = self.profiler(jaccards).query_hog_significant("HOG:0", alpha=ALPHA).hits
-        self.assertEqual(10, hits.height)
-        self.assertEqual(["query_hog_id", "hit_hog_id", "hit_level", "jaccard", "p_value"], hits.columns)
+        # Store like the saver: int32, raveled (k, t) pairs, keys = row numbers
+        wmg = WeightedMinHashGenerator(NCOLS, sample_size=NPERM, seed=1)
+        with h5py.File(self.dir / HASHSTORE, "w") as h5:
+            ds = h5.create_dataset(DATASET, (len(rows), 2 * NPERM), dtype="int32")
+            for key, profile in enumerate(profiles):
+                ds[key, :] = wmg.minhash(profile.astype(float)).hashvalues.ravel()
+        pl.DataFrame(rows, schema=HogEntryIndex.SCHEMA).write_csv(self.dir / MAPPING)
+        IndexManifest(num_permutations=NPERM, hash_seed=1, hashes_dataset=DATASET,
+                      slice_subhogs=True, num_hogs=len(rows)).write(self.dir)
 
-    def test_fdr_bh(self):
-        jaccards = np.array([1.0, 1.0, 0.9, 0.5, 0.5, 0.5, 0.3, 0.3, 0.3, 0.3] + [0.0] * 40)
-        profiler = self.profiler(jaccards)
-        hits = profiler.query_hog_significant("HOG:0", alpha=ALPHA, correction="fdr_bh").hits
+        # sample every HOG of a level, as with a small level of a real index
+        self.calibration = calibrate(self.dir, alphas=[ALPHA], sample_size=500, seed=0)
+        self.profiler = Profiler.from_index_dir(self.dir)
+        self.addCleanup(self.profiler.close)
 
-        # q-values over all 50 candidates of the level, not only the passing ones
-        p = profiler.calibration.p_values("L", jaccards)
-        q = fdr_bh(p, len(jaccards))
-        self.assertEqual(int((q <= ALPHA).sum()), hits.height)
-        self.assertEqual(3, hits.height)
-        np.testing.assert_allclose(np.sort(q[q <= ALPHA]), hits["q_value"].to_numpy())
-        self.assertTrue((hits["q_value"] >= hits["p_value"]).all())
+    def brute_force(self, level):
+        """q-values of all HOGs of `level` against its query, by the definition"""
+        query = self.profiler.hog_index.get_hog_by_hog_id(f"HOG:{level}_query")[0]
+        keys = self.profiler.hog_index.keys_at_level(level)
+        keys = keys[keys != query.hog_key]
+        jaccards = self.profiler.hashes.batch_jaccard(query.hog_key, keys)
+        p = self.calibration.p_values(level, jaccards)
+        q = bh_reference(p, len(keys))
+        hit_ids = [self.profiler.hog_index.get_hog_by_key(int(k)).hog_id for k in keys]
+        return dict(zip(hit_ids, p)), dict(zip(hit_ids, q))
 
-    def test_fdr_bh_before_max_candidates(self):
-        # 5 tied hits pass together (q = 0.016 * 10 / 5); a list cut to
-        # 2 hits before the correction would give q = 0.08 and no hit
-        jaccards = np.array([0.5] * 5 + [0.0] * 5)
-        hits = self.profiler(jaccards).query_hog_significant(
-            "HOG:0", alpha=ALPHA, max_candidates=2, correction="fdr_bh").hits
-        self.assertEqual(2, hits.height)
-        np.testing.assert_allclose([0.016 * 10 / 5] * 2, hits["q_value"].to_numpy(), rtol=0.01)
+    def search(self, level, **kwargs):
+        return self.profiler.query_hog_significant(f"HOG:{level}_query", level=level,
+                                                   alpha=ALPHA, **kwargs).hits
 
-    def test_unreachable_level(self):
-        profiler = self.profiler(np.array([1.0, 0.0]))
-        profiler.calibration.levels["L"].thresholds[repr(ALPHA)] = None
-        hits = profiler.query_hog_significant("HOG:0", alpha=ALPHA, correction="fdr_bh").hits
-        self.assertEqual(0, hits.height)
+    def test_calibration_is_per_level(self):
+        self.assertEqual({"Aves", "Passeriformes"}, set(self.calibration.levels))
+        self.assertEqual(212, self.calibration.levels["Aves"].num_hogs)
+        self.assertEqual(132, self.calibration.levels["Passeriformes"].num_hogs)
+        # one-family-per-HOG levels: all pairs within the level are null pairs
+        self.assertEqual(212 * 211 // 2, self.calibration.levels["Aves"].num_pairs)
+        self.assertEqual(Calibration.read(self.dir / CALIBRATION), self.calibration)
+
+        # different backgrounds give different p-values for the same Jaccard
+        j = np.array([0.5])
+        self.assertNotEqual(self.calibration.p_values("Aves", j)[0],
+                            self.calibration.p_values("Passeriformes", j)[0])
+
+    def test_fdr_bh_is_the_default(self):
+        for level in ("Aves", "Passeriformes"):
+            with self.subTest(level=level):
+                hits = self.search(level)
+                p, q = self.brute_force(level)
+                expected = {h for h, value in q.items() if value <= ALPHA}
+
+                self.assertEqual(["query_hog_id", "hit_hog_id", "hit_level", "jaccard",
+                                  "p_value", "q_value"], hits.columns)
+                # the copies are always significant
+                self.assertTrue({f"HOG:{level}_copy{i}" for i in range(3)} <= expected)
+                self.assertEqual(expected, set(hits["hit_hog_id"]))
+                self.assertTrue((hits["hit_level"] == level).all())
+                for row in hits.iter_rows(named=True):
+                    self.assertAlmostEqual(p[row["hit_hog_id"]], row["p_value"])
+                    self.assertAlmostEqual(q[row["hit_hog_id"]], row["q_value"])
+
+    def test_correction_removes_weak_hits(self):
+        uncorrected = self.search("Aves", correction="none")
+        corrected = self.search("Aves")
+        self.assertEqual(["query_hog_id", "hit_hog_id", "hit_level", "jaccard", "p_value"],
+                         uncorrected.columns)
+        self.assertLess(corrected.height, uncorrected.height)
+        self.assertTrue(set(corrected["hit_hog_id"]) <= set(uncorrected["hit_hog_id"]))
+        self.assertTrue((uncorrected["p_value"] <= ALPHA).all())
+        self.assertTrue((corrected["q_value"] >= corrected["p_value"]).all())
+
+    def test_max_candidates_after_correction(self):
+        full = self.search("Aves")
+        capped = self.search("Aves", max_candidates=2)
+        self.assertGreater(full.height, 2)
+        self.assertEqual(full.head(2)["jaccard"].to_list(), capped["jaccard"].to_list())
+        self.assertTrue(set(capped["hit_hog_id"]) <= set(full["hit_hog_id"]))
+
+    def test_run_search(self):
+        hits = run_search(self.dir, "HOG:Aves_query", level="Aves", threshold=ALPHA)
         self.assertIn("q_value", hits.columns)
+        hits = run_search(self.dir, "HOG:Aves_query", level="Aves", threshold=ALPHA,
+                          correction="none")
+        self.assertNotIn("q_value", hits.columns)
 
     def test_unknown_correction(self):
-        with self.assertRaises(ValueError):
-            self.profiler(np.array([1.0])).query_hog_significant("HOG:0", correction="bonferroni")
+        with self.assertRaisesRegex(ValueError, "bonferroni"):
+            self.search("Aves", correction="bonferroni")
 
 
 if __name__ == "__main__":
