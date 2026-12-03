@@ -394,9 +394,9 @@ class BuildParserBuilder(ParserBuilder):
             "--eventslim",  # compatibility option name; to remove
             dest="min_events",
             help="Minimum number of events (losses + duplications) a profile "
-            "must have to be kept; 0 keeps all (default:0)",
+            "must have to be kept; 0 keeps all (default:1)",
             type=int,
-            default=0,
+            default=1,
         )
         parser.add_argument(
             "--db-type",
