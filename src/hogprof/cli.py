@@ -577,8 +577,8 @@ class CalibrateParserBuilder(ParserBuilder):
                             help=f"Significance levels to calibrate, in addition to {defaults}",
                             type=float, nargs="+", default=[])
         parser.add_argument("--sample-size",
-                            help="Maximum number of subHOGs sampled per level (default:500)",
-                            type=int, default=500)
+                            help="Maximum number of subHOGs sampled per level (default:2000)",
+                            type=int, default=2000)
         parser.add_argument("--seed",
                             type=int, default=None,
                             help="Random seed for reproducibility (default: read from the index)")
