@@ -192,8 +192,7 @@ class Profiler:
     def query_hog_significant(self,
                               hog_name: str,
                               level : str | None = None,
-                              alpha: float = 0.05,
-                              max_candidates: int = 100) -> HogQueryResult:
+                              alpha: float = 0.05) -> HogQueryResult:
         """
         Find HOGs similar to the one with (`hog_name`, `level`) at
         the significance threshold `alpha`.
@@ -209,7 +208,7 @@ class Profiler:
                            "(see `hogprof calibrate` warnings)", alpha, hog.level)
             return HogQueryResult.from_hits([], with_p_values=True)
 
-        hit_keys, jaccards = self._exact_level_search(hog, threshold, max_candidates)
+        hit_keys, jaccards = self._exact_level_search(hog, threshold)
         hits = [self.hog_index.get_hog_by_key(int(hit_key)) for hit_key in hit_keys]
         p_values = self.calibration.p_values(hog.level, np.array([j for j in jaccards]))
 
@@ -228,8 +227,7 @@ class Profiler:
 
     def _exact_level_search(self,
                             query: HogEntry,
-                            min_jaccard: float,
-                            max_candidates: int) -> tuple[np.ndarray, np.ndarray]:
+                            min_jaccard: float) -> tuple[np.ndarray, np.ndarray]:
         """
         For `hog` defined at a certain level, returns the HOGs within radius=`min_jaccard`
         at the same level. Brute forces through the index/MAPPING file (not the forest),
@@ -245,8 +243,8 @@ class Profiler:
         mask = jaccards >= min_jaccard
         keys, scores = candidate_keys[mask], jaccards[mask]
 
-        # sort by Jaccard descending, keep at most max_candidates
-        order = np.argsort(scores)[::-1][:max_candidates]
+        # sort by Jaccard descending
+        order = np.argsort(scores)[::-1]
         return keys[order], scores[order]
 
 
